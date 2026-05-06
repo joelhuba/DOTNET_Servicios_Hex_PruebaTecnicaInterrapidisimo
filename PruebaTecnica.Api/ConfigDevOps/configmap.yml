@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: #{name-app}-config
+  namespace: #{namespace}
+  labels:
+    app: #{name-app}
+data:
+  ASPNETCORE_URLS: "http://+:8080"
+  ASPNETCORE_ENVIRONMENT: "#{ASPNETCORE_ENVIRONMENT}"
+  NOMBRE_SERVICIO: "#{NOMBRE_SERVICIO}"
+  ORIGENES_CORS_PERMITIDOS: "#{ORIGENES_CORS_PERMITIDOS}"
+  JWT_EMISOR: "#{JWT_EMISOR}"
+  JWT_AUDIENCIA: "#{JWT_AUDIENCIA}"
+  JWT_EXPIRACION_MINUTOS: "#{JWT_EXPIRACION_MINUTOS}"

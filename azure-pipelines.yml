@@ -1,0 +1,691 @@
+trigger:
+  branches:
+    include:
+      - main
+      - master
+      - Desarrollo
+      - QA
+      - Produccion
+
+pr:
+  branches:
+    include:
+      - main
+      - master
+      - Desarrollo
+      - QA
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: aws-eks-prueba-tecnica
+  - name: BuildConfiguration
+    value: Release
+  - name: Solucion
+    value: PruebaTecnica.sln
+  - name: ProyectoApi
+    value: PruebaTecnica.Api/PruebaTecnica.Api.csproj
+  - name: DockerfileApi
+    value: PruebaTecnica.Api/Dockerfile
+  - name: ConfigDevOpsPath
+    value: PruebaTecnica.Api/ConfigDevOps
+  - name: AwsLoadBalancerControllerVersion
+    value: v2.14.1
+  - name: AwsLoadBalancerControllerChartVersion
+    value: 1.14.0
+  - name: AwsLoadBalancerControllerRoleName
+    value: AmazonEKSLoadBalancerControllerRole
+
+stages:
+  - stage: Compilar
+    displayName: Compilar y validar API
+    jobs:
+      - job: BuildDotNet
+        displayName: Build .NET
+        steps:
+          - task: UseDotNet@2
+            displayName: Instalar SDK .NET 8
+            inputs:
+              packageType: sdk
+              version: 8.0.x
+
+          - script: dotnet restore "$(Solucion)"
+            displayName: Restaurar paquetes
+
+          - script: dotnet build "$(Solucion)" --configuration "$(BuildConfiguration)" --no-restore
+            displayName: Compilar solucion
+
+          - bash: |
+              set -euo pipefail
+
+              test_projects="$(find . \( -iname '*Tests.csproj' -o -iname '*Pruebas.csproj' \) -print)"
+              if [ -z "$test_projects" ]; then
+                echo "No se encontraron proyectos de pruebas. Se continua con build validado."
+                exit 0
+              fi
+
+              while IFS= read -r project; do
+                echo "Ejecutando pruebas: $project"
+                dotnet test "$project" --configuration "$(BuildConfiguration)" --no-build --logger trx
+              done <<< "$test_projects"
+            displayName: Ejecutar pruebas si existen
+
+  - stage: ValidarConfiguracion
+    displayName: Validar configuracion de despliegue
+    dependsOn: Compilar
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: ValidarVariables
+        displayName: Validar variables y base de datos
+        steps:
+          - bash: |
+              set -euo pipefail
+
+              required_vars=(
+                AWS_ACCESS_KEY_ID
+                AWS_SECRET_ACCESS_KEY
+                AWS_REGION
+                CUENTA_AWS
+                EKS_CLUSTER
+                K8S_NAMESPACE
+                APP_NAME
+                IMAGE_REPOSITORY
+                NOMBRE_IMAGEN
+                CONEXION_APLICACION_ACADEMICA
+                JWT_CLAVE_SECRETA
+                JWT_EMISOR
+                JWT_AUDIENCIA
+                JWT_EXPIRACION_MINUTOS
+                OTEL_EXPORTER_OTLP_ENDPOINT_LOGS
+                OTEL_EXPORTER_OTLP_ENDPOINT_TRACES
+                OTEL_EXPORTER_OTLP_HEADERS
+              )
+
+              missing=0
+              for var_name in "${required_vars[@]}"; do
+                if [ -z "${!var_name:-}" ]; then
+                  echo "##vso[task.logissue type=error]Variable requerida no configurada: $var_name"
+                  missing=1
+                fi
+              done
+
+              if [ "$missing" -ne 0 ]; then
+                exit 1
+              fi
+
+              if echo "$CONEXION_APLICACION_ACADEMICA" | grep -Eiq "(localhost|127\.0\.0\.1|::1)"; then
+                echo "##vso[task.logissue type=error]CONEXION_APLICACION_ACADEMICA apunta a una direccion local. EKS necesita una base de datos accesible desde AWS."
+                exit 1
+              fi
+
+              echo "Configuracion minima validada para ECR, EKS, JWT, Dynatrace y base de datos."
+            displayName: Validar variables obligatorias
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_REGION: $(AWS_REGION)
+              CUENTA_AWS: $(Cuenta_AWS)
+              EKS_CLUSTER: $(EKS_CLUSTER)
+              K8S_NAMESPACE: $(namespace)
+              APP_NAME: $(name-app)
+              IMAGE_REPOSITORY: $(ImageRepository)
+              NOMBRE_IMAGEN: $(NombreImagen)
+              CONEXION_APLICACION_ACADEMICA: $(CONEXION_APLICACION_ACADEMICA)
+              JWT_CLAVE_SECRETA: $(JWT_CLAVE_SECRETA)
+              JWT_EMISOR: $(JWT_EMISOR)
+              JWT_AUDIENCIA: $(JWT_AUDIENCIA)
+              JWT_EXPIRACION_MINUTOS: $(JWT_EXPIRACION_MINUTOS)
+              OTEL_EXPORTER_OTLP_ENDPOINT_LOGS: $(OTEL_EXPORTER_OTLP_ENDPOINT_LOGS)
+              OTEL_EXPORTER_OTLP_ENDPOINT_TRACES: $(OTEL_EXPORTER_OTLP_ENDPOINT_TRACES)
+              OTEL_EXPORTER_OTLP_HEADERS: $(OTEL_EXPORTER_OTLP_HEADERS)
+
+  - stage: PublicarImagen
+    displayName: Construir y publicar imagen en ECR
+    dependsOn: ValidarConfiguracion
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: BuildAndPushEcr
+        displayName: Docker build y push ECR
+        steps:
+          - bash: |
+              set -euo pipefail
+
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "Instalando AWS CLI..."
+                curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+                unzip -q awscliv2.zip
+                sudo ./aws/install
+              fi
+
+              aws --version
+              aws sts get-caller-identity >/dev/null
+              aws ecr describe-repositories \
+                --repository-names "$IMAGE_REPOSITORY" \
+                --region "$AWS_REGION" >/dev/null
+
+              image_uri="$CUENTA_AWS.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_REPOSITORY:$NOMBRE_IMAGEN-$BUILD_BUILDID"
+              echo "Imagen a publicar: $image_uri"
+
+              aws ecr get-login-password --region "$AWS_REGION" |
+                docker login --username AWS --password-stdin "$CUENTA_AWS.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+              docker build \
+                --build-arg BUILD_CONFIGURATION="$BUILD_CONFIGURATION" \
+                -f "$DOCKERFILE_API" \
+                -t "$image_uri" \
+                .
+
+              docker push "$image_uri"
+            displayName: Construir imagen y enviarla a ECR
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+              AWS_REGION: $(AWS_REGION)
+              BUILD_CONFIGURATION: $(BuildConfiguration)
+              CUENTA_AWS: $(Cuenta_AWS)
+              IMAGE_REPOSITORY: $(ImageRepository)
+              NOMBRE_IMAGEN: $(NombreImagen)
+              DOCKERFILE_API: $(DockerfileApi)
+
+  - stage: PrepararIngressAlb
+    displayName: Preparar AWS Load Balancer Controller
+    dependsOn: PublicarImagen
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: InstallAlbController
+        displayName: Instalar/actualizar controller ALB en EKS
+        steps:
+          - task: KubectlInstaller@0
+            displayName: Instalar kubectl
+            inputs:
+              kubectlVersion: latest
+
+          - bash: |
+              set -euo pipefail
+
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "Instalando AWS CLI..."
+                curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+                unzip -q awscliv2.zip
+                sudo ./aws/install
+              fi
+
+              if ! command -v helm >/dev/null 2>&1; then
+                echo "Instalando Helm..."
+                curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+              fi
+
+              aws --version
+              helm version --short
+
+              aws sts get-caller-identity >/dev/null
+              aws eks update-kubeconfig \
+                --name "$EKS_CLUSTER" \
+                --region "$AWS_REGION"
+
+              cluster_oidc_issuer="$(aws eks describe-cluster \
+                --name "$EKS_CLUSTER" \
+                --region "$AWS_REGION" \
+                --query 'cluster.identity.oidc.issuer' \
+                --output text)"
+
+              if [ -z "$cluster_oidc_issuer" ] || [ "$cluster_oidc_issuer" = "None" ]; then
+                echo "##vso[task.logissue type=error]El cluster EKS no expone issuer OIDC. IRSA es requerido para aws-load-balancer-controller."
+                exit 1
+              fi
+
+              oidc_provider="${cluster_oidc_issuer#https://}"
+              oidc_provider_arn=""
+
+              for provider_arn in $(aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text); do
+                provider_url="$(aws iam get-open-id-connect-provider \
+                  --open-id-connect-provider-arn "$provider_arn" \
+                  --query 'Url' \
+                  --output text 2>/dev/null || true)"
+
+                if [ "$provider_url" = "$oidc_provider" ]; then
+                  oidc_provider_arn="$provider_arn"
+                  break
+                fi
+              done
+
+              if [ -n "$oidc_provider_arn" ]; then
+                echo "OIDC provider existente: $oidc_provider_arn"
+              else
+                echo "Creando OIDC provider IAM para $cluster_oidc_issuer"
+                oidc_provider_arn="$(aws iam create-open-id-connect-provider \
+                  --url "$cluster_oidc_issuer" \
+                  --client-id-list sts.amazonaws.com \
+                  --query 'OpenIDConnectProviderArn' \
+                  --output text)"
+              fi
+
+              policy_name="AWSLoadBalancerControllerIAMPolicy"
+              policy_arn="arn:aws:iam::$CUENTA_AWS:policy/$policy_name"
+
+              if aws iam get-policy --policy-arn "$policy_arn" >/dev/null 2>&1; then
+                echo "IAM policy existente: $policy_arn"
+              else
+                echo "Creando IAM policy: $policy_name"
+                curl -sSL \
+                  "https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/$AWS_LOAD_BALANCER_CONTROLLER_VERSION/docs/install/iam_policy.json" \
+                  -o iam_policy.json
+
+                aws iam create-policy \
+                  --policy-name "$policy_name" \
+                  --policy-document file://iam_policy.json >/dev/null
+              fi
+
+              role_name="$AWS_LOAD_BALANCER_CONTROLLER_ROLE_NAME"
+              cat > trust-policy.json <<EOF
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Effect": "Allow",
+                    "Principal": {
+                      "Federated": "$oidc_provider_arn"
+                    },
+                    "Action": "sts:AssumeRoleWithWebIdentity",
+                    "Condition": {
+                      "StringEquals": {
+                        "$oidc_provider:aud": "sts.amazonaws.com",
+                        "$oidc_provider:sub": "system:serviceaccount:kube-system:aws-load-balancer-controller"
+                      }
+                    }
+                  }
+                ]
+              }
+              EOF
+
+              if aws iam get-role --role-name "$role_name" >/dev/null 2>&1; then
+                echo "IAM role existente: $role_name. Actualizando trust policy."
+                aws iam update-assume-role-policy \
+                  --role-name "$role_name" \
+                  --policy-document file://trust-policy.json
+              else
+                echo "Creando IAM role IRSA: $role_name"
+                aws iam create-role \
+                  --role-name "$role_name" \
+                  --assume-role-policy-document file://trust-policy.json >/dev/null
+              fi
+
+              aws iam attach-role-policy \
+                --role-name "$role_name" \
+                --policy-arn "$policy_arn" || true
+
+              role_arn="$(aws iam get-role \
+                --role-name "$role_name" \
+                --query 'Role.Arn' \
+                --output text)"
+
+              kubectl create serviceaccount aws-load-balancer-controller \
+                -n kube-system \
+                --dry-run=client \
+                -o yaml | kubectl apply -f -
+
+              kubectl annotate serviceaccount aws-load-balancer-controller \
+                -n kube-system \
+                eks.amazonaws.com/role-arn="$role_arn" \
+                --overwrite
+
+              sleep 10
+
+              vpc_id="$(aws eks describe-cluster \
+                --name "$EKS_CLUSTER" \
+                --region "$AWS_REGION" \
+                --query 'cluster.resourcesVpcConfig.vpcId' \
+                --output text)"
+
+              echo "Instalando CRDs del AWS Load Balancer Controller..."
+              curl -sSL \
+                https://raw.githubusercontent.com/aws/eks-charts/master/stable/aws-load-balancer-controller/crds/crds.yaml \
+                -o aws-load-balancer-controller-crds.yaml
+              kubectl apply -f aws-load-balancer-controller-crds.yaml
+
+              if ! helm repo list | awk '{print $1}' | grep -qx eks; then
+                helm repo add eks https://aws.github.io/eks-charts
+              fi
+              helm repo update eks
+
+              helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+                -n kube-system \
+                --set clusterName="$EKS_CLUSTER" \
+                --set region="$AWS_REGION" \
+                --set vpcId="$vpc_id" \
+                --set serviceAccount.create=false \
+                --set serviceAccount.name=aws-load-balancer-controller \
+                --version "$AWS_LOAD_BALANCER_CONTROLLER_CHART_VERSION"
+
+              kubectl rollout status deployment/aws-load-balancer-controller -n kube-system --timeout=300s
+              kubectl get deployment aws-load-balancer-controller -n kube-system
+              kubectl get ingressclass alb
+            displayName: Instalar AWS Load Balancer Controller
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+              AWS_REGION: $(AWS_REGION)
+              AWS_LOAD_BALANCER_CONTROLLER_VERSION: $(AwsLoadBalancerControllerVersion)
+              AWS_LOAD_BALANCER_CONTROLLER_CHART_VERSION: $(AwsLoadBalancerControllerChartVersion)
+              AWS_LOAD_BALANCER_CONTROLLER_ROLE_NAME: $(AwsLoadBalancerControllerRoleName)
+              CUENTA_AWS: $(Cuenta_AWS)
+              EKS_CLUSTER: $(EKS_CLUSTER)
+
+  - stage: DesplegarEks
+    displayName: Desplegar en EKS
+    dependsOn: PrepararIngressAlb
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: DeployEks
+        displayName: Aplicar manifiestos Kubernetes
+        steps:
+          - task: KubectlInstaller@0
+            displayName: Instalar kubectl
+            inputs:
+              kubectlVersion: latest
+
+          - bash: |
+              set -euo pipefail
+
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "Instalando AWS CLI..."
+                curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+                unzip -q awscliv2.zip
+                sudo ./aws/install
+              fi
+
+              aws eks update-kubeconfig \
+                --name "$EKS_CLUSTER" \
+                --region "$AWS_REGION"
+
+              kubectl create namespace "$K8S_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+              python3 <<'PY'
+              import os
+              import re
+              import sys
+              from pathlib import Path
+
+              source_dir = Path(os.environ["BUILD_SOURCESDIRECTORY"]) / os.environ["CONFIG_DEVOPS_PATH"]
+              rendered_dir = Path(os.environ["PIPELINE_WORKSPACE"]) / "manifiestos-renderizados"
+
+              def optional_env(name):
+                  value = os.environ.get(name, "").strip()
+                  if value.startswith("$(") and value.endswith(")"):
+                      return ""
+                  return value
+
+              acm_certificate_arn = optional_env("ACM_CERTIFICATE_ARN")
+              alb_listen_ports = '[{"HTTP":80}]'
+              alb_https_annotations = ""
+              if acm_certificate_arn:
+                  alb_listen_ports = '[{"HTTP":80},{"HTTPS":443}]'
+                  alb_https_annotations = (
+                      f'    alb.ingress.kubernetes.io/certificate-arn: "{acm_certificate_arn}"\n'
+                      '    alb.ingress.kubernetes.io/ssl-redirect: "443"\n'
+                  )
+
+              replacements = {
+                  "alb-https-annotations": alb_https_annotations,
+                  "alb-listen-ports": alb_listen_ports,
+                  "ASPNETCORE_ENVIRONMENT": os.environ.get("ASPNETCORE_ENVIRONMENT_VALUE"),
+                  "averageUtilization": os.environ.get("AVERAGE_UTILIZATION"),
+                  "averageUtilizationMemory": os.environ.get("AVERAGE_UTILIZATION_MEMORY"),
+                  "AWS_REGION": os.environ.get("AWS_REGION"),
+                  "Build.BuildId": os.environ.get("BUILD_BUILDID"),
+                  "CONEXION_APLICACION_ACADEMICA": os.environ.get("CONEXION_APLICACION_ACADEMICA"),
+                  "cpuLimit": os.environ.get("CPU_LIMIT"),
+                  "cpuRequest": os.environ.get("CPU_REQUEST"),
+                  "Cuenta_AWS": os.environ.get("CUENTA_AWS"),
+                  "group_name": os.environ.get("GROUP_NAME"),
+                  "ImageRepository": os.environ.get("IMAGE_REPOSITORY"),
+                  "ingressName": os.environ.get("INGRESS_NAME"),
+                  "JWT_AUDIENCIA": os.environ.get("JWT_AUDIENCIA"),
+                  "JWT_CLAVE_SECRETA": os.environ.get("JWT_CLAVE_SECRETA"),
+                  "JWT_EMISOR": os.environ.get("JWT_EMISOR"),
+                  "JWT_EXPIRACION_MINUTOS": os.environ.get("JWT_EXPIRACION_MINUTOS"),
+                  "livenessFailureThreshold": os.environ.get("LIVENESS_FAILURE_THRESHOLD"),
+                  "livenessInitialDelaySeconds": os.environ.get("LIVENESS_INITIAL_DELAY_SECONDS"),
+                  "livenessPeriodSeconds": os.environ.get("LIVENESS_PERIOD_SECONDS"),
+                  "livenessSuccessThreshold": os.environ.get("LIVENESS_SUCCESS_THRESHOLD"),
+                  "livenessTimeoutSeconds": os.environ.get("LIVENESS_TIMEOUT_SECONDS"),
+                  "load-balancer-name": os.environ.get("LOAD_BALANCER_NAME"),
+                  "maxSurge": os.environ.get("MAX_SURGE"),
+                  "maxUnavailable": os.environ.get("MAX_UNAVAILABLE"),
+                  "memoryLimit": os.environ.get("MEMORY_LIMIT"),
+                  "memoryRequest": os.environ.get("MEMORY_REQUEST"),
+                  "name-app": os.environ.get("APP_NAME"),
+                  "namespace": os.environ.get("K8S_NAMESPACE"),
+                  "NOMBRE_SERVICIO": os.environ.get("NOMBRE_SERVICIO"),
+                  "NombreImagen": os.environ.get("NOMBRE_IMAGEN"),
+                  "ORIGENES_CORS_PERMITIDOS": os.environ.get("ORIGENES_CORS_PERMITIDOS"),
+                  "OTEL_EXPORTER_OTLP_ENDPOINT_LOGS": os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT_LOGS"),
+                  "OTEL_EXPORTER_OTLP_ENDPOINT_TRACES": os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT_TRACES"),
+                  "OTEL_EXPORTER_OTLP_HEADERS": os.environ.get("OTEL_EXPORTER_OTLP_HEADERS"),
+                  "progressDeadlineSeconds": os.environ.get("PROGRESS_DEADLINE_SECONDS"),
+                  "readinessFailureThreshold": os.environ.get("READINESS_FAILURE_THRESHOLD"),
+                  "readinessInitialDelaySeconds": os.environ.get("READINESS_INITIAL_DELAY_SECONDS"),
+                  "readinessPeriodSeconds": os.environ.get("READINESS_PERIOD_SECONDS"),
+                  "readinessSuccessThreshold": os.environ.get("READINESS_SUCCESS_THRESHOLD"),
+                  "readinessTimeoutSeconds": os.environ.get("READINESS_TIMEOUT_SECONDS"),
+                  "replicas": os.environ.get("REPLICAS"),
+                  "revisionHistoryLimit": os.environ.get("REVISION_HISTORY_LIMIT"),
+                  "rules-path": os.environ.get("RULES_PATH"),
+                  "scaleMaxReplicas": os.environ.get("SCALE_MAX_REPLICAS"),
+                  "scaleMinReplicas": os.environ.get("SCALE_MIN_REPLICAS"),
+                  "scheme": os.environ.get("SCHEME"),
+              }
+
+              optional_replacements = {"alb-https-annotations"}
+              missing = sorted(
+                  key
+                  for key, value in replacements.items()
+                  if key not in optional_replacements and (value is None or value == "")
+              )
+              if missing:
+                  print("##vso[task.logissue type=error]Faltan variables requeridas: " + ", ".join(missing))
+                  sys.exit(1)
+
+              validation_errors = []
+              if replacements["scheme"] not in ("internal", "internet-facing"):
+                  validation_errors.append("scheme debe ser 'internal' o 'internet-facing'")
+
+              if len(replacements["load-balancer-name"]) > 32:
+                  validation_errors.append("load-balancer-name no puede superar 32 caracteres")
+
+              if acm_certificate_arn and not re.fullmatch(r"arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[0-9a-fA-F-]+", acm_certificate_arn):
+                  validation_errors.append("ACM_CERTIFICATE_ARN no tiene formato de ARN ACM valido")
+
+              if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", replacements["group_name"]):
+                  validation_errors.append("group_name debe tener maximo 63 caracteres, minusculas, numeros, '-' o '.', iniciando y terminando en alfanumerico")
+
+              if not replacements["rules-path"].startswith("/"):
+                  validation_errors.append("rules-path debe iniciar con '/'")
+
+              if validation_errors:
+                  for error in validation_errors:
+                      print("##vso[task.logissue type=error]" + error)
+                  sys.exit(1)
+
+              rendered_dir.mkdir(parents=True, exist_ok=True)
+              unresolved = {}
+
+              for source_file in source_dir.glob("*.yml"):
+                  content = source_file.read_text(encoding="utf-8")
+                  for token, value in replacements.items():
+                      content = content.replace(f"#{{{token}}}", value)
+
+                  if "#{" in content:
+                      unresolved[source_file.name] = [
+                          part.split("}", 1)[0]
+                          for part in content.split("#{")[1:]
+                      ]
+
+                  (rendered_dir / source_file.name).write_text(content, encoding="utf-8")
+
+              if unresolved:
+                  for file_name, tokens in unresolved.items():
+                      print(f"##vso[task.logissue type=error]Tokens sin reemplazar en {file_name}: {', '.join(tokens)}")
+                  sys.exit(1)
+              PY
+
+              rendered_dir="$PIPELINE_WORKSPACE/manifiestos-renderizados"
+
+              if ! kubectl get ingressclass alb >/dev/null 2>&1; then
+                echo "##vso[task.logissue type=error]No existe IngressClass 'alb'. Instala/configura AWS Load Balancer Controller antes de aplicar el Ingress."
+                kubectl get ingressclass || true
+                exit 1
+              fi
+
+              if ! kubectl get deployment aws-load-balancer-controller -n kube-system >/dev/null 2>&1; then
+                echo "##vso[task.logissue type=error]No se encontro deployment/aws-load-balancer-controller en kube-system. Sin este controller no se crean ALB ni TargetGroups desde Ingress."
+                kubectl get pods -n kube-system | grep -i load-balancer || true
+                exit 1
+              fi
+
+              kubectl rollout status deployment/aws-load-balancer-controller -n kube-system --timeout=120s
+
+              kubectl apply -f "$rendered_dir/configmap.yml"
+              kubectl apply -f "$rendered_dir/secret.yml"
+              kubectl apply -f "$rendered_dir/service.yml"
+              kubectl apply -f "$rendered_dir/deployment.yml"
+              kubectl apply -f "$rendered_dir/ingress_eks_private.yml"
+
+              kubectl rollout status deployment/"$APP_NAME" -n "$K8S_NAMESPACE" --timeout=300s
+              kubectl get pods -n "$K8S_NAMESPACE" -l app="$APP_NAME"
+              kubectl get service "$APP_NAME" -n "$K8S_NAMESPACE"
+              kubectl get ingress -n "$K8S_NAMESPACE"
+
+              ingress_address=""
+              for attempt in {1..30}; do
+                ingress_address="$(kubectl get ingress "$INGRESS_NAME" -n "$K8S_NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+                if [ -n "$ingress_address" ]; then
+                  echo "Ingress publicado en: $ingress_address"
+                  break
+                fi
+
+                echo "Esperando reconciliacion del Ingress por AWS Load Balancer Controller ($attempt/30)..."
+                sleep 10
+              done
+
+              if [ -z "$ingress_address" ]; then
+                echo "##vso[task.logissue type=error]El Ingress no obtuvo ADDRESS. Se muestran diagnosticos para ALB/TargetGroups."
+                kubectl describe ingress "$INGRESS_NAME" -n "$K8S_NAMESPACE" || true
+                kubectl get events -n "$K8S_NAMESPACE" --sort-by=.lastTimestamp | tail -n 40 || true
+                kubectl get targetgroupbinding -n "$K8S_NAMESPACE" || true
+                kubectl logs -n kube-system deployment/aws-load-balancer-controller --tail=120 || true
+                exit 1
+              fi
+
+              app_host="${APP_HOST:-}"
+              if [[ "$app_host" == \$\(* ]]; then
+                app_host=""
+              fi
+
+              acm_certificate_arn="${ACM_CERTIFICATE_ARN:-}"
+              if [[ "$acm_certificate_arn" == \$\(* ]]; then
+                acm_certificate_arn=""
+              fi
+
+              url_scheme="http"
+              https_status="No"
+              if [ -n "$acm_certificate_arn" ]; then
+                url_scheme="https"
+                https_status="Si"
+              fi
+
+              alb_url="http://$ingress_address"
+              application_url="$alb_url"
+              if [ -n "$app_host" ]; then
+                application_url="$url_scheme://$app_host"
+              fi
+
+              if [ -n "$app_host" ] && [ "$SCHEME" = "internal" ]; then
+                echo "##vso[task.logissue type=warning]APP_HOST esta configurado, pero el ALB es internal. La URL solo sera accesible desde la red privada/VPN que resuelva hacia ese ALB."
+              fi
+
+              if [ -n "$app_host" ] && [ -z "$acm_certificate_arn" ]; then
+                echo "##vso[task.logissue type=warning]APP_HOST esta configurado sin ACM_CERTIFICATE_ARN. La URL publicada sera HTTP; para HTTPS debes usar un certificado ACM en la misma region del ALB."
+              fi
+
+              echo "URL ALB: $alb_url"
+              echo "URL aplicacion: $application_url"
+              echo "##vso[task.setvariable variable=ALB_DNS]$ingress_address"
+              echo "##vso[task.setvariable variable=APPLICATION_URL]$application_url"
+
+              summary_file="$PIPELINE_WORKSPACE/deployment-url-summary.md"
+              {
+                echo "### Despliegue EKS"
+                echo ""
+                echo "| Campo | Valor |"
+                echo "| --- | --- |"
+                echo "| Namespace | $K8S_NAMESPACE |"
+                echo "| Aplicacion | $APP_NAME |"
+                echo "| ALB DNS | $ingress_address |"
+                echo "| URL ALB | $alb_url |"
+                echo "| URL aplicacion | $application_url |"
+                echo "| Scheme | $SCHEME |"
+                echo "| HTTPS | $https_status |"
+                echo ""
+                echo "Para Hostinger, el registro DNS del subdominio debe apuntar al ALB DNS mostrado arriba."
+              } > "$summary_file"
+              echo "##vso[task.uploadsummary]$summary_file"
+
+              kubectl get targetgroupbinding -n "$K8S_NAMESPACE" || true
+            displayName: Renderizar manifiestos y desplegar
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+              AWS_REGION: $(AWS_REGION)
+              ACM_CERTIFICATE_ARN: $(ACM_CERTIFICATE_ARN)
+              APP_HOST: $(app-host)
+              CONFIG_DEVOPS_PATH: $(ConfigDevOpsPath)
+              EKS_CLUSTER: $(EKS_CLUSTER)
+              K8S_NAMESPACE: $(namespace)
+              APP_NAME: $(name-app)
+              ASPNETCORE_ENVIRONMENT_VALUE: $(ASPNETCORE_ENVIRONMENT)
+              AVERAGE_UTILIZATION: $(averageUtilization)
+              AVERAGE_UTILIZATION_MEMORY: $(averageUtilizationMemory)
+              CONEXION_APLICACION_ACADEMICA: $(CONEXION_APLICACION_ACADEMICA)
+              CPU_LIMIT: $(cpuLimit)
+              CPU_REQUEST: $(cpuRequest)
+              CUENTA_AWS: $(Cuenta_AWS)
+              GROUP_NAME: $(group_name)
+              IMAGE_REPOSITORY: $(ImageRepository)
+              INGRESS_NAME: $(ingressName)
+              JWT_AUDIENCIA: $(JWT_AUDIENCIA)
+              JWT_CLAVE_SECRETA: $(JWT_CLAVE_SECRETA)
+              JWT_EMISOR: $(JWT_EMISOR)
+              JWT_EXPIRACION_MINUTOS: $(JWT_EXPIRACION_MINUTOS)
+              LIVENESS_FAILURE_THRESHOLD: $(livenessFailureThreshold)
+              LIVENESS_INITIAL_DELAY_SECONDS: $(livenessInitialDelaySeconds)
+              LIVENESS_PERIOD_SECONDS: $(livenessPeriodSeconds)
+              LIVENESS_SUCCESS_THRESHOLD: $(livenessSuccessThreshold)
+              LIVENESS_TIMEOUT_SECONDS: $(livenessTimeoutSeconds)
+              LOAD_BALANCER_NAME: $(load-balancer-name)
+              MAX_SURGE: $(maxSurge)
+              MAX_UNAVAILABLE: $(maxUnavailable)
+              MEMORY_LIMIT: $(memoryLimit)
+              MEMORY_REQUEST: $(memoryRequest)
+              NOMBRE_SERVICIO: $(NOMBRE_SERVICIO)
+              NOMBRE_IMAGEN: $(NombreImagen)
+              ORIGENES_CORS_PERMITIDOS: $(ORIGENES_CORS_PERMITIDOS)
+              OTEL_EXPORTER_OTLP_ENDPOINT_LOGS: $(OTEL_EXPORTER_OTLP_ENDPOINT_LOGS)
+              OTEL_EXPORTER_OTLP_ENDPOINT_TRACES: $(OTEL_EXPORTER_OTLP_ENDPOINT_TRACES)
+              OTEL_EXPORTER_OTLP_HEADERS: $(OTEL_EXPORTER_OTLP_HEADERS)
+              PROGRESS_DEADLINE_SECONDS: $(progressDeadlineSeconds)
+              READINESS_FAILURE_THRESHOLD: $(readinessFailureThreshold)
+              READINESS_INITIAL_DELAY_SECONDS: $(readinessInitialDelaySeconds)
+              READINESS_PERIOD_SECONDS: $(readinessPeriodSeconds)
+              READINESS_SUCCESS_THRESHOLD: $(readinessSuccessThreshold)
+              READINESS_TIMEOUT_SECONDS: $(readinessTimeoutSeconds)
+              REPLICAS: $(replicas)
+              REVISION_HISTORY_LIMIT: $(revisionHistoryLimit)
+              RULES_PATH: $(rules-path)
+              SCALE_MAX_REPLICAS: $(scaleMaxReplicas)
+              SCALE_MIN_REPLICAS: $(scaleMinReplicas)
+              SCHEME: $(scheme)

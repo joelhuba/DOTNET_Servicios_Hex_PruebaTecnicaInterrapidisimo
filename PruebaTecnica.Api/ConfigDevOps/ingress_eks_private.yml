@@ -1,0 +1,31 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: "#{ingressName}"
+  namespace: "#{namespace}"
+  labels:
+    app: "#{name-app}"
+  annotations:
+    alb.ingress.kubernetes.io/scheme: "#{scheme}"
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/listen-ports: '#{alb-listen-ports}'
+#{alb-https-annotations}    alb.ingress.kubernetes.io/group.name: "#{group_name}"
+    alb.ingress.kubernetes.io/load-balancer-name: "#{load-balancer-name}"
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=60
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/HealthCheck
+    alb.ingress.kubernetes.io/healthcheck-port: traffic-port
+    alb.ingress.kubernetes.io/success-codes: "200-399"
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: "#{rules-path}"
+            pathType: Prefix
+            backend:
+              service:
+                name: "#{name-app}"
+                port:
+                  number: 80
